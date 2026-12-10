@@ -76,10 +76,7 @@ impl<O: ReadOffset> Directory<O> {
         // Read file entries.
         let mut items: Vec<FsElement<O>> = Vec::new();
 
-        loop {
-            // read primary entry
-            let entry = reader.read()?;
-
+        while let Some(entry) = reader.read()? {
             // unused entries are ignored
             if entry.unused() {
                 continue;
