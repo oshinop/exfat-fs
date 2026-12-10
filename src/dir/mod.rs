@@ -165,9 +165,7 @@ impl<O: ReadOffset> Root<O> {
         let mut volume_label: Option<Label> = None;
         let mut items: Vec<FsElement<O>> = Vec::new();
 
-        loop {
-            let entry = reader.read()?;
-
+        while let Some(entry) = reader.read()? {
             // unused entries are ignored
             if entry.unused() {
                 continue;
@@ -259,5 +257,219 @@ impl<O: ReadOffset> Root<O> {
             volume_label,
             items,
         })
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use super::*;
+    use crate::error::{DirectoryError, FileParserError};
+
+    #[derive(Debug)]
+    struct MemDisk(Vec<u8>);
+
+    impl ReadOffset for MemDisk {
+        type Err = std::io::Error;
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, Self::Err> {
+            let start = usize::try_from(offset).unwrap_or(self.0.len());
+            if start >= self.0.len() {
+                return Ok(0);
+            }
+            let avail = &self.0[start..];
+            let n = avail.len().min(buf.len());
+            buf[..n].copy_from_slice(&avail[..n]);
+            Ok(n)
+        }
+    }
+
+    const BPS: usize = 512;
+    const FAT_SECTOR: usize = 24;
+    const HEAP_SECTOR: usize = 25;
+
+    fn cluster_offset(cluster: u32) -> usize {
+        (HEAP_SECTOR + (cluster as usize - 2)) * BPS
+    }
+
+    fn write_fat_entry(img: &mut [u8], cluster: u32, value: u32) {
+        let off = FAT_SECTOR * BPS + (cluster as usize) * 4;
+        img[off..off + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn write_slot(img: &mut [u8], cluster: u32, slot: usize, bytes: &[u8; 32]) {
+        let off = cluster_offset(cluster) + slot * 32;
+        img[off..off + 32].copy_from_slice(bytes);
+    }
+
+    fn make_file_set(
+        name: &str,
+        is_dir: bool,
+        first_cluster: u32,
+        data_len: u64,
+    ) -> [[u8; 32]; 3] {
+        let utf16: Vec<u16> = name.encode_utf16().collect();
+        assert!(!utf16.is_empty() && utf16.len() <= 15);
+
+        let mut file = [0u8; 32];
+        file[0] = 0x85;
+        file[1] = 2;
+        let attrs: u16 = if is_dir { 0x0010 } else { 0x0020 };
+        file[4..6].copy_from_slice(&attrs.to_le_bytes());
+
+        let mut stream = [0u8; 32];
+        stream[0] = 0xC0;
+        stream[1] = 0x01;
+        stream[3] = utf16.len() as u8;
+        stream[8..16].copy_from_slice(&data_len.to_le_bytes());
+        stream[20..24].copy_from_slice(&first_cluster.to_le_bytes());
+        stream[24..32].copy_from_slice(&data_len.to_le_bytes());
+
+        let mut fname = [0u8; 32];
+        fname[0] = 0xC1;
+        for (i, ch) in utf16.iter().enumerate() {
+            fname[2 + i * 2..4 + i * 2].copy_from_slice(&ch.to_le_bytes());
+        }
+
+        [file, stream, fname]
+    }
+
+    fn make_base_image(cluster_count: u32) -> Vec<u8> {
+        let total_sectors = HEAP_SECTOR + cluster_count as usize;
+        let mut img = vec![0u8; total_sectors * BPS];
+
+        img[0..3].copy_from_slice(&[0xEB, 0x76, 0x90]);
+        img[3..11].copy_from_slice(b"EXFAT   ");
+        img[72..80].copy_from_slice(&(total_sectors as u64).to_le_bytes());
+        img[80..84].copy_from_slice(&(FAT_SECTOR as u32).to_le_bytes());
+        img[84..88].copy_from_slice(&1u32.to_le_bytes());
+        img[88..92].copy_from_slice(&(HEAP_SECTOR as u32).to_le_bytes());
+        img[92..96].copy_from_slice(&cluster_count.to_le_bytes());
+        img[96..100].copy_from_slice(&2u32.to_le_bytes());
+        img[108] = 9;
+        img[109] = 0;
+        img[110] = 1;
+        img[510] = 0x55;
+        img[511] = 0xAA;
+
+        write_fat_entry(&mut img, 0, 0xFFFFFFF8);
+        write_fat_entry(&mut img, 1, 0xFFFFFFFF);
+        write_fat_entry(&mut img, 2, 0xFFFFFFFF);
+        write_fat_entry(&mut img, 3, 0xFFFFFFFF);
+        write_fat_entry(&mut img, 4, 0xFFFFFFFF);
+
+        let mut bitmap = [0u8; 32];
+        bitmap[0] = 0x81;
+        bitmap[20..24].copy_from_slice(&3u32.to_le_bytes());
+        bitmap[24..32].copy_from_slice(&2u64.to_le_bytes());
+        write_slot(&mut img, 2, 0, &bitmap);
+
+        let mut upcase = [0u8; 32];
+        upcase[0] = 0x82;
+        upcase[20..24].copy_from_slice(&4u32.to_le_bytes());
+        upcase[24..32].copy_from_slice(&2u64.to_le_bytes());
+        write_slot(&mut img, 2, 1, &upcase);
+
+        img
+    }
+
+    #[test]
+    fn directory_filling_cluster_chain_without_eod_opens_all_entries() {
+        let mut img = make_base_image(16);
+
+        write_fat_entry(&mut img, 5, 6);
+        write_fat_entry(&mut img, 6, 7);
+        write_fat_entry(&mut img, 7, 0xFFFFFFFF);
+
+        for (i, slot) in make_file_set("event", true, 5, (3 * BPS) as u64)
+            .iter()
+            .enumerate()
+        {
+            write_slot(&mut img, 2, 2 + i, slot);
+        }
+        for f in 0..3usize {
+            let name = format!("r{f}");
+            for (i, slot) in make_file_set(&name, false, 0, 0).iter().enumerate() {
+                write_slot(&mut img, 2, 5 + f * 3 + i, slot);
+            }
+        }
+        let mut unused = [0u8; 32];
+        unused[0] = 0x05;
+        write_slot(&mut img, 2, 14, &unused);
+        write_slot(&mut img, 2, 15, &unused);
+
+        let chain = [5u32, 6, 7];
+        for idx in 0..16usize {
+            let name = format!("f{idx:02}");
+            let entries = make_file_set(&name, false, 0, 0);
+            for (k, slot) in entries.iter().enumerate() {
+                let abs_slot = idx * 3 + k;
+                write_slot(&mut img, chain[abs_slot / 16], abs_slot % 16, slot);
+            }
+        }
+
+        let mut root = Root::open(MemDisk(img)).expect("root open");
+        assert_eq!(root.items().len(), 4);
+
+        let event_dir = root
+            .items()
+            .iter()
+            .find_map(|item| match item {
+                FsElement::D(d) if d.name() == "event" => Some(d),
+                _ => None,
+            })
+            .expect("event dir");
+
+        let children = event_dir.open().expect("event open");
+        let names: Vec<&str> = children
+            .iter()
+            .map(|el| match el {
+                FsElement::F(f) => f.name(),
+                FsElement::D(d) => d.name(),
+            })
+            .collect();
+        assert_eq!(names.len(), 16);
+        assert_eq!(names[0], "f00");
+        assert_eq!(names[15], "f15");
+    }
+
+    #[test]
+    fn truncated_file_entry_at_end_of_cluster_chain_returns_error() {
+        let mut img = make_base_image(16);
+        write_fat_entry(&mut img, 5, 0xFFFFFFFF);
+
+        for (i, slot) in make_file_set("broken", true, 5, BPS as u64)
+            .iter()
+            .enumerate()
+        {
+            write_slot(&mut img, 2, 2 + i, slot);
+        }
+
+        for idx in 0..5usize {
+            let name = format!("ok{idx}");
+            for (k, slot) in make_file_set(&name, false, 0, 0).iter().enumerate() {
+                write_slot(&mut img, 5, idx * 3 + k, slot);
+            }
+        }
+        let mut dangling_file = [0u8; 32];
+        dangling_file[0] = 0x85;
+        dangling_file[1] = 2;
+        write_slot(&mut img, 5, 15, &dangling_file);
+
+        let mut root = Root::open(MemDisk(img)).expect("root open");
+        let broken_dir = root
+            .items()
+            .iter()
+            .find_map(|item| match item {
+                FsElement::D(d) if d.name() == "broken" => Some(d),
+                _ => None,
+            })
+            .expect("broken dir");
+
+        assert!(matches!(
+            broken_dir.open(),
+            Err(DirectoryError::InvalidFileEntry(
+                FileParserError::NoStreamExtension
+            ))
+        ));
     }
 }
